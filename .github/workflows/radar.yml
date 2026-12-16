@@ -65,13 +65,41 @@ jobs:
         uses: actions/deploy-pages@v4
         continue-on-error: true
 
-      # Panne passagère de GitHub Pages (erreur 500) : le passage suivant republiera, inutile d'envoyer un e-mail d'échec.
-      # On ne signale l'échec que si le site publié n'a plus été mis à jour depuis plus d'1 h (25/11/2026, demande d'Alan).
-      - if: steps.deploy2.outcome == 'failure'
+      # Vérification après publication (16/12/2026) : le 15/12 à 21h30 UTC, GitHub Pages a cessé de servir les nouvelles versions
+      # alors que chaque publication était « réussie » (site figé 14 h, sans e-mail). On relit donc le site en ligne.
+      # Pannes passagères (erreur 500, retard) : simple avertissement, le passage suivant republie.
+      # E-mail (échec du passage) seulement si le site en ligne a plus d'1 h : une fois en passant 1 h, puis une fois toutes les 6 h
+      # (fenêtres de 10 min = un seul passage), pour ne pas recevoir un e-mail toutes les 10 min (demande d'Alan, trop d'e-mails).
+      - name: Vérifier que le site en ligne est à jour
+        if: always() && steps.pages.outcome == 'success'
         env:
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        shell: python
         run: |
-          age=$(curl -fsS --max-time 30 "$PAGES_URL/data/frames.json" | python3 -c "import sys,json,datetime as d; g=json.load(sys.stdin)['generated']; print(int((d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(g.replace('Z','+00:00'))).total_seconds()//60))" || echo 9999)
-          echo "Publication impossible (GitHub Pages) ; site publié il y a $age min."
-          if [ "$age" -gt 60 ]; then echo "::error::Site non mis à jour depuis plus d'1 h"; exit 1; fi
-          echo "::warning::Publication reportée au prochain passage"
+          import json, os, time, urllib.request, datetime as d
+          url = os.environ["PAGES_URL"].rstrip("/") + "/data/frames.json"
+          try:
+              attendu = json.load(open("site/data/frames.json"))["generated"]
+          except Exception:
+              attendu = None
+          en_ligne = None
+          for essai in range(6):  # jusqu'à ~1 min 30 pour laisser le site se mettre à jour
+              try:
+                  with urllib.request.urlopen(f"{url}?v={int(time.time())}", timeout=30) as r:
+                      en_ligne = json.load(r)["generated"]
+              except Exception as exc:
+                  print(f"Lecture du site impossible : {exc}")
+              if attendu and en_ligne == attendu:
+                  print(f"Site en ligne à jour ({en_ligne}).")
+                  raise SystemExit(0)
+              time.sleep(15)
+          if en_ligne:
+              age = int((d.datetime.now(d.timezone.utc) - d.datetime.fromisoformat(en_ligne.replace("Z", "+00:00"))).total_seconds() // 60)
+          else:
+              age = 9999
+          print(f"Le site en ligne n'a pas la nouvelle version : il date d'il y a {age} min (attendu {attendu}).")
+          if age >= 60 and (age - 60) % 360 < 10:
+              print(f"::error::Site figé depuis {age // 60} h {age % 60:02d} : GitHub Pages ne prend plus les nouvelles versions. "
+                    "Remède : Settings → Pages → Source : « Deploy from a branch » puis remettre « GitHub Actions ».")
+              raise SystemExit(1)
+          print("::warning::Site en ligne pas encore à jour (nouvel essai au prochain passage).")
