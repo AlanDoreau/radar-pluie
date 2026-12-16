@@ -1005,10 +1005,15 @@ const POINTS = [
   // Ciel sans pluie (codes 0 à 3) recalculé depuis les nuages bas / moyens / hauts (28/11/2026, Alan : « temps assez dégagé,
   // l'appli met couvert »). Le code d'Open-Meteo suit la couverture totale, où un voile de nuages hauts (cirrus, laisse
   // passer le soleil) compte autant qu'une couche basse grise : les nuages hauts ne comptent ici que pour moitié.
-  function skyCode(code, lo, mi, hi) {
-    if (code == null || code > 3 || lo == null || mi == null || hi == null) return code;
-    const c = Math.max(lo, mi, hi * 0.5);
-    return c < 20 ? 0 : c < 45 ? 1 : c < 80 ? 2 : 3;
+  // sun = part de l'heure (0–1) avec du soleil (sunshine_duration Open-Meteo). 16/12/2026 : Alan en plein soleil, l'appli
+  // disait « couvert » : meteofrance_seamless classait un voile de cirrus en nuages moyens (100 %), alors qu'AROME calculait
+  // 100 % d'ensoleillement. Le soleil calculé ne sert qu'à éclaircir (au lever/coucher, soleil bas = peu d'ensoleillement même ciel clair).
+  function skyCode(code, lo, mi, hi, sun) {
+    if (code == null || code > 3) return code;
+    let c = code;
+    if (lo != null && mi != null && hi != null) { const cv = Math.max(lo, mi, hi * 0.5); c = cv < 20 ? 0 : cv < 45 ? 1 : cv < 80 ? 2 : 3; }
+    if (sun != null && sun >= 0.1) c = Math.min(c, sun >= 0.75 ? 0 : sun >= 0.4 ? 1 : 2);
+    return c;
   }
   function dropsFor(mm, per) {  // per : 'day' ou 'bloc' (2 h)
     const t = per === 'day' ? [0.2, 1, 5, 15] : [0.1, 0.5, 2, 5];
@@ -1099,7 +1104,7 @@ const POINTS = [
     } catch {}
     const q = `latitude=${lieu.lat}&longitude=${lieu.lon}&timezone=Europe%2FParis&forecast_days=10`;
     try {
-      const HV = 'temperature_2m,precipitation,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,relative_humidity_2m,dew_point_2m,cloud_cover_low,cloud_cover_mid,cloud_cover_high';
+      const HV = 'temperature_2m,precipitation,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,relative_humidity_2m,dew_point_2m,cloud_cover_low,cloud_cover_mid,cloud_cover_high,sunshine_duration';
       const ensP = fetch(`https://ensemble-api.open-meteo.com/v1/ensemble?${q}&hourly=precipitation&models=ecmwf_ifs025`).then(r => r.json()).catch(() => null);
       const [f, mf] = await Promise.all([
         fetch(`https://api.open-meteo.com/v1/forecast?${q}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_gusts_10m_max,wind_direction_10m_dominant,sunrise,sunset&hourly=${HV},precipitation_probability,is_day`).then(r => r.json()),
@@ -1111,10 +1116,13 @@ const POINTS = [
       // valeur Météo-France quand elle existe (J1 à ~J4), sinon modèle européen
       const pick = (v, k) => (M && M[v][k] != null ? M[v][k] : H[v][k]);
       const isMF = (k) => !!(M && M.precipitation[k] != null && M.temperature_2m[k] != null);
+      // ensoleillement autour de l'heure k (la valeur de l'heure k couvre k-1 → k) : moyenne de l'heure avant et de l'heure après
+      const sunAt = (k) => { const a = pick('sunshine_duration', k), b = k + 1 < H.time.length ? pick('sunshine_duration', k + 1) : null;
+        const v = [a, b].filter(x => x != null); return v.length ? v.reduce((x, y) => x + y, 0) / v.length / 3600 : null; };
       const days = f.daily.time.map((date, i) => {
         const hours = [];
         H.time.forEach((t, k) => { if (t.startsWith(date)) hours.push({ t, h: +t.slice(11, 13), mf: isMF(k), temp: pick('temperature_2m', k), mm: pick('precipitation', k), prob: H.precipitation_probability[k],
-          code: skyCode(pick('weather_code', k), pick('cloud_cover_low', k), pick('cloud_cover_mid', k), pick('cloud_cover_high', k)), rh: pick('relative_humidity_2m', k), dp: pick('dew_point_2m', k), ws: pick('wind_speed_10m', k), wg: pick('wind_gusts_10m', k), wd: pick('wind_direction_10m', k), day: H.is_day[k] }); });
+          code: skyCode(pick('weather_code', k), pick('cloud_cover_low', k), pick('cloud_cover_mid', k), pick('cloud_cover_high', k), sunAt(k)), rh: pick('relative_humidity_2m', k), dp: pick('dew_point_2m', k), ws: pick('wind_speed_10m', k), wg: pick('wind_gusts_10m', k), wd: pick('wind_direction_10m', k), day: H.is_day[k] }); });
         const nMF = hours.filter(h => h.mf).length, fromMF = nMF >= hours.length - 2 && hours.length > 0;
         const wmean = hours.reduce((a, h) => a + (h.ws || 0), 0) / Math.max(1, hours.length);
         const hsum = hours.reduce((a, h) => a + (h.mm || 0), 0);
@@ -1294,7 +1302,7 @@ const POINTS = [
     omAt = Date.now();
     const V = 'temperature_2m,relative_humidity_2m,dew_point_2m,wind_speed_10m,wind_gusts_10m,wind_direction_10m';
     try {
-      const j = await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${rel.lieu.lat}&longitude=${rel.lieu.lon}&timezone=GMT&past_days=1&forecast_days=1&models=meteofrance_seamless&current=${V},weather_code,is_day,cloud_cover_low,cloud_cover_mid,cloud_cover_high&hourly=${V}`)).json();
+      const j = await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${rel.lieu.lat}&longitude=${rel.lieu.lon}&timezone=GMT&past_days=1&forecast_days=1&models=meteofrance_seamless&current=${V},weather_code,is_day,cloud_cover_low,cloud_cover_mid,cloud_cover_high,sunshine_duration&hourly=${V}`)).json();
       const val = (src, i) => { const g = (n) => { const x = i == null ? src[n] : src[n][i]; return x == null ? undefined : x; };
         const r = { t: g('temperature_2m'), u: g('relative_humidity_2m'), td: g('dew_point_2m'), ff: g('wind_speed_10m'), fx: g('wind_gusts_10m'), dd: g('wind_direction_10m') };
         ['u', 'ff', 'fx', 'dd'].forEach(k => { if (r[k] != null) r[k] = Math.round(r[k]); });
@@ -1302,7 +1310,7 @@ const POINTS = [
         Object.keys(r).forEach(k => r[k] === undefined && delete r[k]); return r; };
       const h = {}, now = Date.now();
       j.hourly.time.forEach((t, i) => { if (Date.parse(t + 'Z') <= now) h[t + 'Z'] = val(j.hourly, i); });
-      om = { cur: val(j.current), time: j.current.time + 'Z', h, code: skyCode(j.current.weather_code, j.current.cloud_cover_low, j.current.cloud_cover_mid, j.current.cloud_cover_high), day: j.current.is_day };
+      om = { cur: val(j.current), time: j.current.time + 'Z', h, code: skyCode(j.current.weather_code, j.current.cloud_cover_low, j.current.cloud_cover_mid, j.current.cloud_cover_high, j.current.sunshine_duration != null ? j.current.sunshine_duration / (j.current.interval || 900) : null), day: j.current.is_day };
       try { localStorage.setItem('radar-pluie-ciel', JSON.stringify({ code: om.code, day: om.day, at: Date.now() })); } catch {}
       renderReleves();
     } catch { omAt = 0; }
