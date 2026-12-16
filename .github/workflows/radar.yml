@@ -100,6 +100,6 @@ jobs:
           print(f"Le site en ligne n'a pas la nouvelle version : il date d'il y a {age} min (attendu {attendu}).")
           if age >= 60 and (age - 60) % 360 < 10:
               print(f"::error::Site figé depuis {age // 60} h {age % 60:02d} : GitHub Pages ne prend plus les nouvelles versions. "
-                    "Remède : Settings → Pages → Source : « Deploy from a branch » puis remettre « GitHub Actions ».")
+                    "Remède : pousser un nouveau commit sur main (a marché le 16/12/2026), sinon Settings → Pages → Source : « Deploy from a branch » puis remettre « GitHub Actions ».")
               raise SystemExit(1)
           print("::warning::Site en ligne pas encore à jour (nouvel essai au prochain passage).")
