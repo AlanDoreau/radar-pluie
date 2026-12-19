@@ -483,6 +483,7 @@ const POINTS = [
   const RL = ['radarA', 'radarB'], HL = ['hdA', 'hdB'];
   const VIDE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
   let front = 0, frontKey = null, pending = null, pendingN = 0, pendingFade = 0, fadeNext = 0;
+  let arrivees = {}, hdFront = -1;  // images de la paire cachée déjà arrivées ; paire dont l'image HD est affichée (-1 : aucune)
   const coordsOf = (bd) => { const [[s, w], [n, e]] = bd; return [[w, n], [e, n], [e, s], [w, s]]; };
   const keyOf = (f) => f.file + '|' + (f.hd || '');
   const paint = (op) => ({ 'raster-opacity': op, 'raster-fade-duration': 0, 'raster-resampling': 'linear' });
@@ -499,12 +500,12 @@ const POINTS = [
           map.addLayer({ id: HL[k], type: 'raster', source: HL[k], paint: paint(k === 0 && f.hd ? opacity : 0) }, firstLabel());
         }
       });
-      front = 0; frontKey = keyOf(f); return;
+      front = 0; frontKey = keyOf(f); hdFront = f.hd && meta.hd_bounds ? 0 : -1; return;
     }
     if (radarBusy) { radarNext = [f, fade]; return; }  // une image à la fois : on garde seulement la dernière demandée
     if (keyOf(f) === frontKey) return;
     const b = 1 - front;
-    radarBusy = true; pending = f; pendingFade = fade; pendingN = 1;
+    radarBusy = true; pending = f; pendingFade = fade; pendingN = 1; arrivees = {};
     clearTimeout(busyTimer); busyTimer = setTimeout(() => radarLoaded(true), 3000);
     if (f.hd && meta.hd_bounds && map.getSource(HL[b])) { pendingN = 2; map.getSource(HL[b]).updateImage({ url: f.hd, coordinates: coordsOf(meta.hd_bounds) }); }
     map.getSource(RL[b]).updateImage({ url: f.file, coordinates: coordsOf(meta.bounds) });
@@ -514,19 +515,26 @@ const POINTS = [
   function radarLoaded(force) {
     if (force !== true && --pendingN > 0) return;  // on attend les deux images de la paire
     clearTimeout(busyTimer);
+    const b = 1 - front;
+    // Délai dépassé (réseau lent) et l'image France pas arrivée : on garde l'image affichée plutôt que d'en montrer une vide ou ancienne.
+    if (force === true && pending && !arrivees[RL[b]]) pending = null;
     if (radarBusy && pending) {
-      const b = 1 - front, d = pendingFade;
+      const d = pendingFade;
       // l'image qui arrive apparaît sur toute la durée ; l'ancienne s'efface un peu après, pour ne pas « blanchir » au milieu du fondu
       const inT = { duration: d, delay: 0 }, outT = { duration: Math.round(d * 0.6), delay: Math.round(d * 0.4) };
       const set = (id, op, tr) => { if (!map.getLayer(id)) return; map.setPaintProperty(id, 'raster-opacity-transition', tr); map.setPaintProperty(id, 'raster-opacity', op); };
-      set(RL[b], opacity, inT); set(HL[b], pending.hd ? opacity : 0, inT);
-      set(RL[front], 0, outT); set(HL[front], 0, outT);
+      set(RL[b], opacity, inT); set(RL[front], 0, outT);
+      // Carré HD autour de la maison (laissé vide dans l'image France) : on ne l'éteint jamais avant que la nouvelle image HD soit là,
+      // sinon un carré sans pluie apparaît (19/12/2026, signalé par Alan sur Android).
+      const hdOk = pending.hd && map.getSource(HL[b]) && (force !== true || arrivees[HL[b]]);
+      if (hdOk) { set(HL[b], opacity, inT); if (hdFront !== b) set(HL[front], 0, outT); hdFront = b; }
+      else if (!pending.hd) { set(HL[0], 0, outT); set(HL[1], 0, outT); hdFront = -1; }
       front = b; frontKey = keyOf(pending); pending = null;
     }
     radarBusy = false;
     if (radarNext) { const [n, fd] = radarNext; radarNext = null; display(n, fd); }
   }
-  map.on('sourcedata', (e) => { if ((RL.includes(e.sourceId) || HL.includes(e.sourceId)) && e.sourceDataType === 'content' && radarBusy) radarLoaded(); });
+  map.on('sourcedata', (e) => { if ((RL.includes(e.sourceId) || HL.includes(e.sourceId)) && e.sourceDataType === 'content' && radarBusy && !arrivees[e.sourceId]) { arrivees[e.sourceId] = true; radarLoaded(); } });
   // Après chaque changement de fond : remettre le radar et le cercle de précision GPS.
   map.on('style.load', () => {
     styleReady = true; front = 0; frontKey = null; pending = null; radarBusy = false; radarNext = null;
@@ -536,6 +544,19 @@ const POINTS = [
     map.addLayer({ id: 'me-acc-line', type: 'line', source: 'me-acc', paint: { 'line-color': '#1f8ef1', 'line-width': 1 } });
     ensureLayers();
   });
+  // Android : quand l'appli passe en arrière-plan, le téléphone peut reprendre la mémoire graphique de la carte
+  // → carte grise au retour (19/12/2026). On redessine tout si elle revient, sinon on recharge la page sur l'onglet Radar.
+  let glPerdu = false;
+  map.on('webglcontextlost', () => { glPerdu = true; });
+  map.on('webglcontextrestored', () => { glPerdu = false; setFond(fondKey, false); });
+  function carteOk() {
+    let perdu = glPerdu;
+    try { const gl = map.painter && map.painter.context && map.painter.context.gl; if (gl && gl.isContextLost()) perdu = true; } catch {}
+    if (!perdu) return true;
+    try { sessionStorage.setItem('radar-pluie-page', 'radar'); } catch {}
+    location.reload();
+    return false;
+  }
   function imageFor(f) {
     if (!images[f.file]) {
       const img = new Image(); img.decoding = 'async'; img.src = f.file;
@@ -962,7 +983,7 @@ const POINTS = [
     page = p;
     document.querySelectorAll('.page').forEach(el => el.classList.toggle('active', el.id === 'page-' + p));
     document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.page === p));
-    if (p === 'radar') { frames.forEach(f => imageFor(f)); setTimeout(() => { map.resize(); if (!garderVue) vueMaison(); garderVue = false; if (frames.length) { show(nowIdx); play(); } }, 30); }
+    if (p === 'radar') { if (!carteOk()) return; frames.forEach(f => imageFor(f)); setTimeout(() => { map.resize(); if (!garderVue) vueMaison(); garderVue = false; if (frames.length) { show(nowIdx); play(); } }, 30); }
     else { pause(); }
     if (p === 'prev' && mini) setTimeout(() => mini.invalidateSize(), 30);
     if (p === 'rel') loadReleves();
@@ -1518,7 +1539,14 @@ const POINTS = [
   loadReleves();
   // toutes les 3 min, et au retour sur l'appli : radar, vigilance et relevés (cadre « Dernier relevé » compris)
   setInterval(() => { loadFrames(false); loadVigilance(); loadReleves(); }, REFRESH_MS);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadFrames(false); loadVigilance(); loadReleves(); } });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    loadFrames(false); loadVigilance(); loadReleves();
+    // retour sur l'appli : on laisse 1,5 s au téléphone pour rendre la carte, sinon on la recharge (seulement si on est sur Radar)
+    if (page === 'radar') setTimeout(() => { if (page === 'radar' && carteOk()) { map.resize(); map.triggerRepaint(); } }, 1500);
+  });
+  // après un rechargement pour carte grise : revenir directement sur Radar
+  try { if (sessionStorage.getItem('radar-pluie-page') === 'radar') { sessionStorage.removeItem('radar-pluie-page'); go('radar'); } } catch {}
   // la position GPS n'est demandée que sur appui du bouton 📍
 })();
 </script>
